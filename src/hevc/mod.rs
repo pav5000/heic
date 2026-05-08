@@ -398,8 +398,9 @@ impl VideoDecoder {
             .ok_or(HevcError::MissingParameterSet("PPS"))?;
 
         let parse_result = slice::SliceHeader::parse(nal, &sps, &pps)?;
-        let slice_header = parse_result.header;
+        let mut slice_header = parse_result.header;
         let data_offset = parse_result.data_offset;
+        adjust_entry_point_offsets_for_epb(nal, data_offset, &mut slice_header.entry_point_offsets);
 
         // When a new picture starts, finish the previous one
         let mut output_frame = None;
@@ -799,6 +800,71 @@ fn apply_loop_filters(
     }
 }
 
+fn adjust_entry_point_offsets_for_epb(
+    nal: &bitstream::NalUnit<'_>,
+    data_offset: usize,
+    offsets: &mut [u32],
+) {
+    if offsets.is_empty() || nal.raw_data.len() < 2 {
+        return;
+    }
+
+    let raw_payload = &nal.raw_data[2..];
+    let Some(raw_data_start) = rbsp_to_raw_offset(raw_payload, data_offset) else {
+        return;
+    };
+    let epb_before_data = count_epb_before(raw_payload, raw_data_start);
+
+    // Entry-point offsets are signalled against the original EBSP bytes, but
+    // SliceContext decodes from the RBSP payload with emulation bytes removed.
+    let mut cumulative = 0usize;
+    let mut prev_adjusted = 0u32;
+    for offset in offsets {
+        cumulative = cumulative.saturating_add(*offset as usize);
+        let raw_limit = raw_data_start
+            .saturating_add(cumulative)
+            .min(raw_payload.len());
+        let skipped = count_epb_before(raw_payload, raw_limit).saturating_sub(epb_before_data);
+        let adjusted = cumulative.saturating_sub(skipped).min(u32::MAX as usize) as u32;
+        *offset = adjusted.saturating_sub(prev_adjusted);
+        prev_adjusted = adjusted;
+    }
+}
+
+fn rbsp_to_raw_offset(raw: &[u8], rbsp_target: usize) -> Option<usize> {
+    let mut raw_pos = 0usize;
+    let mut rbsp_pos = 0usize;
+    while raw_pos < raw.len() && rbsp_pos < rbsp_target {
+        if raw_pos + 2 < raw.len()
+            && raw[raw_pos] == 0
+            && raw[raw_pos + 1] == 0
+            && raw[raw_pos + 2] == 3
+        {
+            raw_pos += 3;
+            rbsp_pos += 2;
+        } else {
+            raw_pos += 1;
+            rbsp_pos += 1;
+        }
+    }
+    (rbsp_pos == rbsp_target).then_some(raw_pos)
+}
+
+fn count_epb_before(raw: &[u8], limit: usize) -> usize {
+    let limit = limit.min(raw.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 2 < limit {
+        if raw[i] == 0 && raw[i + 1] == 0 && raw[i + 2] == 3 {
+            count += 1;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 /// Stateless decode of a single slice (for HEIC I-frame images).
 /// Rejects P/B slices — use `VideoDecoder` for inter prediction.
 fn decode_slice(
@@ -808,8 +874,9 @@ fn decode_slice(
     frame: &mut DecodedFrame,
 ) -> Result<()> {
     let parse_result = slice::SliceHeader::parse(nal, sps, pps)?;
-    let slice_header = parse_result.header;
+    let mut slice_header = parse_result.header;
     let data_offset = parse_result.data_offset;
+    adjust_entry_point_offsets_for_epb(nal, data_offset, &mut slice_header.entry_point_offsets);
 
     if !slice_header.slice_type.is_intra() {
         return Err(HevcError::Unsupported(
